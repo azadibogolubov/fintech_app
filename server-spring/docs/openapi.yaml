@@ -1,0 +1,243 @@
+openapi: 3.1.0
+info:
+  title: AEP evidence chain demo API
+  version: 0.1.0
+  description: |
+    Demo evidence service for agentic checkout (ideation only, not for production).
+    Guard rejections return 409 with an error message. PAP and A2A wrappers are demo
+    extensions, not in AEP v1.0.1. The /ledger endpoints exist on the Spring backend only.
+servers:
+  - url: http://localhost:8080
+tags:
+  - name: Chains
+    description: Build and verify one agentic checkout evidence chain
+  - name: Ledger
+    description: Append-only SQLite record of every transaction (Spring backend only)
+paths:
+  /chains:
+    post:
+      tags: [Chains]
+      operationId: createChain
+      summary: Start a new demo transaction
+      description: Creates an empty chain with its own server signing key.
+      responses:
+        '200': { $ref: '#/components/responses/Chain' }
+  /chains/{id}:
+    get:
+      tags: [Chains]
+      operationId: getChain
+      summary: Get the chain and its verification report
+      parameters: [{ $ref: '#/components/parameters/ChainId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Chain' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /chains/{id}/next:
+    post:
+      tags: [Chains]
+      operationId: appendNext
+      summary: Append the next artifact
+      description: 'Order: discovery, referral, intent, delegation, policy, cart, authorization (seals), fulfillment.'
+      parameters: [{ $ref: '#/components/parameters/ChainId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Chain' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Rejected' }
+  /chains/{id}/run-all:
+    post:
+      tags: [Chains]
+      operationId: appendAll
+      summary: Append every remaining artifact
+      parameters: [{ $ref: '#/components/parameters/ChainId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Chain' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Rejected' }
+  /chains/{id}/tamper:
+    post:
+      tags: [Chains]
+      operationId: tamperCart
+      summary: Simulate an attacker editing the cart total in the live chain
+      description: Changes the in-memory chain only. The ledger copy is unaffected.
+      parameters:
+        - $ref: '#/components/parameters/ChainId'
+        - name: rehash
+          in: query
+          required: false
+          description: true also recomputes the artifact hash (the signature is kept, so it still fails)
+          schema: { type: boolean, default: false }
+      responses:
+        '200': { $ref: '#/components/responses/Chain' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Rejected' }
+  /chains/{id}/undo:
+    post:
+      tags: [Chains]
+      operationId: undoTamper
+      summary: Restore the artifact changed by /tamper
+      description: 409 if nothing was tampered.
+      parameters: [{ $ref: '#/components/parameters/ChainId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Chain' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Rejected' }
+  /chains/{id}/append:
+    post:
+      tags: [Chains]
+      operationId: writeAfterSeal
+      summary: Attempt a write after the seal
+      description: 'Always 409: rejected as sealed, or as not sealed yet. Demonstrates the seal.'
+      parameters:
+        - $ref: '#/components/parameters/ChainId'
+        - name: type
+          in: query
+          required: false
+          description: Artifact type to attempt
+          schema: { type: string, default: cart }
+      responses:
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Rejected' }
+  /ledger:
+    get:
+      tags: [Ledger]
+      operationId: listTransactions
+      summary: List tracked transactions
+      description: Rows of the transaction_summary view, newest first.
+      responses:
+        '200':
+          description: Transaction summaries
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/TransactionSummary' } }
+  /ledger/{id}:
+    get:
+      tags: [Ledger]
+      operationId: getLedger
+      summary: Stored rows for one chain, verified independently of the live chain
+      parameters: [{ $ref: '#/components/parameters/ChainId' }]
+      responses:
+        '200':
+          description: Ledger copy of the chain
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LedgerView' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /ledger/{id}/try-update:
+    post:
+      tags: [Ledger]
+      operationId: tryLedgerUpdate
+      summary: Issue a raw SQL UPDATE against the ledger
+      description: Always rejected by the database with 409. Demonstrates append-only enforcement.
+      parameters: [{ $ref: '#/components/parameters/ChainId' }]
+      responses:
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Rejected' }
+components:
+  parameters:
+    ChainId:
+      name: id
+      in: path
+      required: true
+      description: Chain id returned by POST /chains
+      schema: { type: string, examples: ['66255a83'] }
+  responses:
+    Chain:
+      description: Full chain state with verification
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ChainView' }
+    NotFound:
+      description: Unknown chain id
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    Rejected:
+      description: A guard or the database rejected the operation
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+          examples:
+            sealed:
+              value: { error: 'chain is sealed; only fulfillment may be appended' }
+  schemas:
+    ApiError:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+    Checks:
+      type: object
+      description: Per-artifact verification results
+      required: [link, hash, sig]
+      properties:
+        link: { type: boolean, description: "previous_hash equals the preceding artifact's hash" }
+        hash: { type: boolean, description: 'recomputed hash equals the stored current_hash' }
+        sig: { type: boolean, description: 'Ed25519 server signature over current_hash verifies' }
+    Artifact:
+      type: object
+      required: [seq, artifact_type, actor_type, actor_id, interaction_channel, payload, metadata,
+                 previous_hash, timestamp, current_hash, server_sig, checks]
+      properties:
+        seq: { type: integer, minimum: 1 }
+        artifact_type:
+          type: string
+          enum: [discovery, referral, intent, delegation, policy, cart, authorization, fulfillment]
+        actor_type: { type: string, examples: [agent, user, merchant, psp, fulfillment_provider] }
+        actor_id: { type: string }
+        interaction_channel: { type: [string, 'null'] }
+        payload: { type: object, additionalProperties: true, description: 'Artifact-type specific fields' }
+        metadata: { type: [object, 'null'], additionalProperties: true }
+        previous_hash: { type: [string, 'null'] }
+        timestamp: { type: string, format: date-time }
+        current_hash: { type: string, examples: ['sha256:9f2c...'] }
+        server_sig: { type: string, description: Base64 Ed25519 signature }
+        checks: { $ref: '#/components/schemas/Checks' }
+    Verification:
+      type: object
+      required: [valid, hash_chain_intact, hashes_match, signatures_valid, chain_complete, verified, strength_tier, errors]
+      properties:
+        valid: { type: boolean }
+        hash_chain_intact: { type: boolean }
+        hashes_match: { type: boolean }
+        signatures_valid: { type: boolean }
+        chain_complete: { type: boolean }
+        verified: { type: integer, description: 'Number of artifacts passing every check' }
+        strength_tier: { type: string, enum: [S, A, B, C, D] }
+        errors: { type: array, items: { type: string } }
+    ChainView:
+      type: object
+      required: [id, sealed, sealed_bundle_hash, total_steps, next_step, can_tamper, can_undo, artifacts, wrappers, verification]
+      properties:
+        id: { type: string }
+        sealed: { type: boolean }
+        sealed_bundle_hash: { type: [string, 'null'] }
+        total_steps: { type: integer }
+        next_step: { type: [string, 'null'], description: 'Type of the next artifact, null when complete' }
+        can_tamper: { type: boolean }
+        can_undo: { type: boolean }
+        artifacts: { type: array, items: { $ref: '#/components/schemas/Artifact' } }
+        wrappers:
+          type: [object, 'null']
+          description: Per-protocol verification of the delegation artifact (null until it exists). PAP and A2A are extensions.
+          additionalProperties: { type: boolean }
+          examples:
+            - { TAP: true, AP2: true, UCP session: true, MCP: true, PAP: true, A2A: true }
+        verification: { $ref: '#/components/schemas/Verification' }
+    LedgerView:
+      type: object
+      required: [chain_id, live_matches_ledger, sealed_bundle_hash, verification, artifacts]
+      properties:
+        chain_id: { type: string }
+        live_matches_ledger: { type: boolean, description: 'false when the in-memory chain differs from the stored rows' }
+        sealed_bundle_hash: { type: [string, 'null'] }
+        verification: { $ref: '#/components/schemas/Verification' }
+        artifacts: { type: array, items: { $ref: '#/components/schemas/Artifact' } }
+    TransactionSummary:
+      type: object
+      required: [chain_id, txn_type, created_at, artifact_count, last_artifact_type, sealed_bundle_hash]
+      properties:
+        chain_id: { type: string }
+        txn_type: { type: string, examples: [ai_referral_agent_session] }
+        created_at: { type: string, format: date-time }
+        artifact_count: { type: integer }
+        last_artifact_type: { type: [string, 'null'] }
+        sealed_bundle_hash: { type: [string, 'null'] }
